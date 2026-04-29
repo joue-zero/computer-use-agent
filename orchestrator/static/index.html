@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Computer Use Agent</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <meta name="color-scheme" content="dark" />
+    <style>
+      /* Scrollbar styling */
+      ::-webkit-scrollbar { width: 6px; height: 6px; }
+      ::-webkit-scrollbar-track { background: transparent; }
+      ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 3px; }
+
+      /* Smooth SSE event rows */
+      .event-row { animation: fadeIn 0.15s ease; }
+      @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; } }
+
+      /* VNC iframe fills its container */
+      #vncFrame { width: 100%; height: 100%; border: none; }
+
+      /* Startup spinner */
+      .spinner {
+        width: 36px; height: 36px;
+        border: 3px solid #3f3f46;
+        border-top-color: #10b981;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+
+      /* Toast */
+      .toast {
+        pointer-events: auto;
+        animation: slideIn 0.2s ease, fadeOut 0.4s ease 3.6s forwards;
+      }
+      @keyframes slideIn { from { opacity:0; transform:translateY(8px); } to { opacity:1; } }
+      @keyframes fadeOut { to { opacity:0; transform:translateY(4px); } }
+    </style>
+  </head>
+
+  <body class="bg-zinc-950 text-zinc-100 h-screen flex flex-col overflow-hidden">
+
+    <!-- ── Top bar ─────────────────────────────────────────────────── -->
+    <header class="flex-none flex items-center justify-between px-5 py-3 border-b border-zinc-800 bg-zinc-950">
+      <div class="flex items-center gap-3">
+        <span class="font-semibold tracking-wide text-sm">Computer Use Agent</span>
+        <span id="orchStatus"
+              class="text-[11px] px-2 py-0.5 rounded-full border border-zinc-700 text-zinc-400">
+          checking…
+        </span>
+      </div>
+      <button id="newSessionBtn"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium hover:bg-emerald-500 disabled:opacity-50 transition-colors">
+        <span class="text-base leading-none">+</span> New Session
+      </button>
+    </header>
+
+    <!-- ── Three-pane body ─────────────────────────────────────────── -->
+    <div class="flex flex-1 min-h-0">
+
+      <!-- ── Left: Session list ──────────────────────────────────── -->
+      <aside class="w-64 flex-none flex flex-col border-r border-zinc-800 bg-zinc-950/60">
+        <div class="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-widest text-zinc-500">
+          Sessions
+        </div>
+        <nav id="sessionList" class="flex-1 overflow-y-auto px-2 pb-3 space-y-1">
+          <!-- populated by JS -->
+        </nav>
+        <div class="px-3 py-2 border-t border-zinc-800 text-[11px] text-zinc-500 leading-relaxed">
+          Each session runs in its own isolated VM container — tasks run fully in parallel.
+        </div>
+      </aside>
+
+      <!-- ── Middle: VNC console ─────────────────────────────────── -->
+      <section class="flex-1 flex flex-col border-r border-zinc-800 bg-zinc-900 min-w-0">
+        <div class="flex-none flex items-center justify-between px-4 py-2 border-b border-zinc-800">
+          <span class="text-sm font-medium text-zinc-300">VM Console</span>
+          <a id="openVncBtn"
+             class="hidden text-xs text-emerald-400 hover:text-emerald-300 underline"
+             target="_blank" rel="noopener" href="#">
+            Open in new tab ↗
+          </a>
+        </div>
+
+        <!-- State: no session selected -->
+        <div id="vncPlaceholder"
+             class="flex-1 flex items-center justify-center text-zinc-600 text-sm select-none">
+          Select a session to view its VM screen
+        </div>
+
+        <!-- State: container is starting up -->
+        <div id="vncLoading" class="hidden flex-1 flex flex-col items-center justify-center gap-4 select-none">
+          <div class="spinner"></div>
+          <div class="text-center">
+            <div class="text-zinc-300 text-sm font-medium">Starting VM container…</div>
+            <div id="vncLoadingDetail" class="text-zinc-600 text-xs mt-1">Launching Xvfb · VNC · noVNC · agent runtime</div>
+          </div>
+        </div>
+
+        <!-- State: ready — load noVNC iframe -->
+        <iframe id="vncFrame" class="flex-1 hidden" allow="fullscreen"></iframe>
+      </section>
+
+      <!-- ── Right: Chat + input ─────────────────────────────────── -->
+      <section class="w-96 flex-none flex flex-col bg-zinc-950">
+
+        <!-- Chat header -->
+        <div class="flex-none flex items-center justify-between px-4 py-2 border-b border-zinc-800">
+          <span class="text-sm font-medium text-zinc-300 truncate" id="chatTitle">No session</span>
+          <div class="flex items-center gap-2">
+            <span id="runStatus" class="text-[11px] text-zinc-500">Idle</span>
+            <button id="clearChatBtn"
+                    class="hidden text-[11px] text-zinc-500 hover:text-zinc-300">
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <!-- Messages -->
+        <div id="chatMessages"
+             class="flex-1 overflow-y-auto px-4 py-4 space-y-3 text-sm">
+          <div id="chatEmpty" class="text-zinc-600 text-sm mt-8 text-center select-none">
+            Create or select a session, then send a task.
+          </div>
+        </div>
+
+        <!-- Event feed (tool calls, etc.) -->
+        <div class="flex-none border-t border-zinc-800">
+          <div class="flex items-center justify-between px-4 py-1.5">
+            <span class="text-[11px] font-semibold uppercase tracking-widest text-zinc-500">
+              Live Events
+            </span>
+            <button id="clearLogBtn" class="text-[11px] text-zinc-600 hover:text-zinc-400">Clear</button>
+          </div>
+          <div id="eventLog"
+               class="px-4 pb-2 space-y-0.5 overflow-y-auto"
+               style="max-height: 160px; font-size: 11px; font-family: monospace;">
+          </div>
+        </div>
+
+        <!-- Composer -->
+        <div id="composerWrap"
+             class="flex-none border-t border-zinc-800 px-4 py-3">
+          <div class="flex gap-2 items-end">
+            <textarea id="composer"
+                      rows="2"
+                      placeholder="Describe a task for the agent…"
+                      class="flex-1 resize-none rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm outline-none focus:border-zinc-500 placeholder-zinc-600 transition-colors"></textarea>
+            <button id="sendBtn"
+                    class="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold hover:bg-emerald-500 disabled:opacity-40 transition-colors">
+              Send
+            </button>
+          </div>
+          <div class="mt-1.5 text-[11px] text-zinc-600">Enter to send · Shift+Enter for newline</div>
+        </div>
+
+      </section>
+    </div><!-- /body -->
+
+    <!-- ── Toast notifications ────────────────────────────────────── -->
+    <div id="toastContainer"
+         class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none">
+    </div>
+
+    <!-- ── Delete confirmation modal ──────────────────────────────── -->
+    <div id="deleteModal"
+         class="hidden fixed inset-0 bg-black/60 flex items-center justify-center z-50">
+      <div class="bg-zinc-900 border border-zinc-700 rounded-2xl p-6 w-80 shadow-2xl">
+        <div class="font-semibold mb-2">Delete session?</div>
+        <p class="text-sm text-zinc-400 mb-4">This will stop and remove the container. This cannot be undone.</p>
+        <div class="flex gap-2 justify-end">
+          <button id="deleteCancelBtn"
+                  class="rounded-lg border border-zinc-700 px-4 py-2 text-sm hover:bg-zinc-800">
+            Cancel
+          </button>
+          <button id="deleteConfirmBtn"
+                  class="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium hover:bg-red-500">
+            Delete
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

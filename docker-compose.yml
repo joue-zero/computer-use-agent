@@ -1,0 +1,53 @@
+services:
+
+  # ── Orchestrator ─────────────────────────────────────────────────────────
+  # Handles session management and spawns per-session containers.
+  # Run natively on the host (recommended) or in Docker (requires TCP daemon).
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.orchestrator
+    env_file: .env
+    ports:
+      - "7000:7000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@postgres:5432/${POSTGRES_DB:-computer_use}"
+      DOCKER_BASE_URL: "tcp://host.docker.internal:2375"
+      SESSION_RUNTIME_IMAGE: "computeruse-session-runtime:latest"
+      DOCKER_NETWORK: "computeruse_default"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # ── Postgres ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+      POSTGRES_DB: ${POSTGRES_DB:-computer_use}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-computer_use}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Session runtime image (build target only) ─────────────────────────────
+  # Build this image once; orchestrator will spawn containers from it on demand.
+  # Not started as a service — containers are created dynamically per-session.
+  session-runtime:
+    build:
+      context: .
+      dockerfile: Dockerfile.session
+    image: computeruse-session-runtime:latest
+    profiles: ["build-only"]
+
+volumes:
+  postgres_data:

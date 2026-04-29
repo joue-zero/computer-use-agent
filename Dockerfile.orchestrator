@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+
+WORKDIR /srv/orchestrator
+
+COPY pyproject.toml README.md ./
+COPY orchestrator ./orchestrator
+
+RUN pip install --no-cache-dir -e .
+
+EXPOSE 7000
+
+CMD ["uvicorn", "orchestrator.main:app", "--host", "0.0.0.0", "--port", "7000"]
+

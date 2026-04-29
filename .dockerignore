@@ -1,0 +1,7 @@
+.git
+.venv
+__pycache__
+*.pyc
+data
+computer_use_backend.egg-info
+.env

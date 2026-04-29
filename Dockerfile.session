@@ -1,0 +1,14 @@
+FROM ghcr.io/anthropics/anthropic-quickstarts:computer-use-demo-latest
+
+WORKDIR /home/computeruse/backend
+
+COPY pyproject.toml README.md ./
+RUN pip install --no-cache-dir -e .
+
+COPY app ./app
+
+COPY session_entrypoint.sh /home/computeruse/session_entrypoint.sh
+RUN sed -i 's/\r$//' /home/computeruse/session_entrypoint.sh
+
+ENTRYPOINT ["bash", "/home/computeruse/session_entrypoint.sh"]
+
