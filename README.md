@@ -10,13 +10,6 @@ with a scalable, concurrent session management API.
 
 ---
 
-## Video
-
-
-And Here is the demo **video** [link](https://drive.google.com/drive/folders/1fB6mIHDU45xGKK9rY1_d6niYnRXkIWT1?usp=sharing)
-
----
-
 ## Architecture
 
 ```
