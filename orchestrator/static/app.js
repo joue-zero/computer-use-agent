@@ -61,6 +61,80 @@ let streamBubble = null;
 let streamText = "";
 
 // ---------------------------------------------------------------------------
+// Per-session message cache
+// ---------------------------------------------------------------------------
+// Stores every rendered message as a structured object the moment it arrives,
+// so the full step-by-step view (tool cards, screenshots, text) survives
+// session switches without touching the DOM as a snapshot.
+//
+// Shape of a cached entry (CachedMessage):
+//   { type: "bubble",         role, text }
+//   { type: "tool_use",       toolName, inputObj }
+//   { type: "screenshot",     base64 }
+//   { type: "completed_pill"            }
+//
+// Key = session_id  →  Value = CachedMessage[]
+
+const sessionMsgCache = new Map();
+let _suppressCache = false;   // true while re-rendering from cache (prevents double-push)
+
+function _getCache(id) {
+  if (!sessionMsgCache.has(id)) sessionMsgCache.set(id, []);
+  return sessionMsgCache.get(id);
+}
+
+/** Push a message into the active session's cache (no-op during restore). */
+function _push(msg) {
+  if (_suppressCache || !activeId) return;
+  _getCache(activeId).push(msg);
+}
+
+/**
+ * Flush any in-progress streamed assistant text to the cache.
+ * Call this before inserting a tool card or completing a turn, so the
+ * text that preceded the tool call is saved as its own bubble entry.
+ */
+function _flushStream() {
+  if (streamText) {
+    _push({ type: "bubble", role: "assistant", text: streamText });
+  }
+}
+
+/** Re-render all cached messages for a session. Returns false if cache is empty. */
+function _renderCache(id) {
+  const msgs = sessionMsgCache.get(id);
+  if (!msgs || msgs.length === 0) return false;
+  _suppressCache = true;
+  clearMessages();
+  for (const m of msgs) {
+    if (m.type === "bubble") {
+      addBubble(m.role, m.text);
+    } else if (m.type === "tool_use") {
+      addToolUseCard(m.toolName, m.inputObj);
+    } else if (m.type === "screenshot") {
+      addScreenshot(m.base64);
+    } else if (m.type === "completed_pill") {
+      _appendCompletedPill();
+    }
+  }
+  _suppressCache = false;
+  $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+  return true;
+}
+
+/** Append the green "task complete" pill — extracted so cache restore can call it too. */
+function _appendCompletedPill() {
+  const el = document.createElement("div");
+  el.className = "flex justify-center my-2";
+  el.innerHTML = `
+    <div class="text-[11px] px-3 py-1.5 rounded-full border border-emerald-700/50 text-emerald-400 bg-emerald-950/40 select-none">
+      ✓ Task complete — enter your next task below
+    </div>`;
+  $("chatMessages").appendChild(el);
+  $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
 // Toast notifications
 // ---------------------------------------------------------------------------
 
@@ -213,10 +287,14 @@ function sessionById(id) {
 
 async function setActive(id) {
   if (id === activeId) return;
-  closeSse();
+
+  // Flush any in-progress streamed text into the old session's cache before
+  // switching, so nothing is lost mid-stream.
+  _flushStream();
   streamBubble = null;
   streamText = "";
 
+  closeSse();
   activeId = id;
   renderSessionList();
 
@@ -230,8 +308,6 @@ async function setActive(id) {
   $("clearChatBtn").classList.remove("hidden");
   clearMessages();
 
-  // Show spinner in VNC panel while the container boots.
-  // Don't load the iframe yet — it would show an ugly "host not found" page.
   showVncLoading();
   setStatus("Starting container…");
 
@@ -248,12 +324,19 @@ async function setActive(id) {
     return;
   }
 
-  // Container is up — load the VNC iframe (auto-connects, no manual click needed)
-  // and connect the SSE stream.
   showVncReady(s.vnc_web_url);
-  setStatus("Loading…");
-  await loadHistory(s);
-  setStatus("Connecting…");
+
+  // Re-render from the per-message cache if this session has been visited
+  // in this page load — every tool card and screenshot is preserved.
+  // Fall back to loadHistory (text-only from DB) for fresh page loads.
+  if (_renderCache(id)) {
+    setStatus("Connecting…");
+  } else {
+    setStatus("Loading…");
+    await loadFullHistory(s);
+    setStatus("Connecting…");
+  }
+
   startSse(s);
 }
 
@@ -336,6 +419,49 @@ function addBubble(role, text) {
   return bubble;
 }
 
+/** Styled card for a tool-use step (matches the PDF "Tool Use: computer / Input: …" format). */
+function addToolUseCard(toolName, inputObj) {
+  hideChatEmpty();
+  const action = inputObj.action || toolName;
+
+  // Build a readable key=value list of the input params (excluding "action").
+  const params = Object.entries(inputObj)
+    .filter(([k]) => k !== "action")
+    .map(([k, v]) => {
+      const val = typeof v === "object" ? JSON.stringify(v) : String(v);
+      return `<span class="text-zinc-400">${esc(k)}:</span> ${esc(val.slice(0, 120))}`;
+    })
+    .join("  ");
+
+  const wrap = document.createElement("div");
+  wrap.className = "flex justify-start";
+  wrap.innerHTML = `
+    <div class="max-w-[90%] rounded-xl border border-yellow-700/40 bg-yellow-950/20 px-3 py-2 text-xs font-mono">
+      <div class="text-yellow-400 font-semibold">Tool Use: ${esc(toolName)}</div>
+      <div class="text-yellow-200/80 mt-0.5">action: <span class="text-yellow-100">${esc(action)}</span></div>
+      ${params ? `<div class="text-yellow-200/60 mt-0.5 leading-relaxed">${params}</div>` : ""}
+    </div>`;
+  $("chatMessages").appendChild(wrap);
+  $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+}
+
+/** Inline screenshot rendered directly in the chat panel. */
+function addScreenshot(base64) {
+  hideChatEmpty();
+  const wrap = document.createElement("div");
+  wrap.className = "flex justify-start";
+  wrap.innerHTML = `
+    <div class="max-w-[90%] rounded-xl border border-zinc-700 bg-zinc-900 overflow-hidden">
+      <div class="text-[10px] text-zinc-500 px-2 pt-1.5 pb-1 font-mono">📸 screenshot result</div>
+      <img src="data:image/png;base64,${base64}"
+           class="block w-full cursor-zoom-in"
+           style="max-height: 220px; object-fit: contain; background:#111;"
+           onclick="this.style.maxHeight = this.style.maxHeight === 'none' ? '220px' : 'none'" />
+    </div>`;
+  $("chatMessages").appendChild(wrap);
+  $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+}
+
 // ---------------------------------------------------------------------------
 // Event log
 // ---------------------------------------------------------------------------
@@ -372,6 +498,125 @@ function setStatus(text) {
 // History
 // ---------------------------------------------------------------------------
 
+/**
+ * Full history reconstruction from the /events log.
+ *
+ * Fetches /events (tool calls, screenshots, assistant chunks) and /history
+ * (user messages) in parallel, then replays them in order to rebuild the
+ * exact same step-by-step view you saw during the live session — including
+ * screenshots — so a page reload shows the complete conversation.
+ *
+ * Each rendered message is also pushed into sessionMsgCache so subsequent
+ * session switches use the fast in-memory path instead of hitting the API.
+ *
+ * Falls back to text-only /history if /events is unavailable.
+ */
+async function loadFullHistory(s) {
+  try {
+    const base = fixLoopback(s.api_base_url);
+    const [histRes, evtRes] = await Promise.all([
+      fetch(`${base}/history`),
+      fetch(`${base}/events`),
+    ]);
+
+    // Graceful fallback: if /events isn't available (old container), render text only.
+    if (!evtRes.ok) {
+      if (histRes.ok) {
+        const messages = await histRes.json();
+        for (const m of messages) {
+          _push({ type: "bubble", role: m.role, text: m.content });
+          addBubble(m.role, m.content);
+        }
+      }
+      setStatus("Idle");
+      return;
+    }
+
+    const events   = await evtRes.json();
+    const allMsgs  = histRes.ok ? await histRes.json() : [];
+    // User messages are interleaved with events: each session_started corresponds
+    // to the next user message in chronological order.
+    const userMsgs = allMsgs.filter((m) => m.role === "user");
+    let userIdx    = 0;
+    let pendingText = "";
+
+    const flushText = () => {
+      if (!pendingText) return;
+      _push({ type: "bubble", role: "assistant", text: pendingText });
+      addBubble("assistant", pendingText);
+      pendingText = "";
+    };
+
+    for (const evt of events) {
+
+      if (evt.event_type === "session_started") {
+        // Each session_started marks the beginning of an agent turn, triggered
+        // by the corresponding user message.
+        if (userIdx < userMsgs.length) {
+          const txt = userMsgs[userIdx++].content;
+          _push({ type: "bubble", role: "user", text: txt });
+          addBubble("user", txt);
+        }
+        continue;
+      }
+
+      if (evt.event_type === "assistant_chunk") {
+        pendingText += evt.payload;
+        continue;
+      }
+
+      if (evt.event_type === "tool_use") {
+        flushText();
+        let obj = {};
+        try { obj = JSON.parse(evt.payload); } catch { /* keep defaults */ }
+        _push({ type: "tool_use", toolName: obj.name || "tool", inputObj: obj.input || {} });
+        addToolUseCard(obj.name || "tool", obj.input || {});
+        continue;
+      }
+
+      if (evt.event_type === "tool_result") {
+        let result = {};
+        try { result = JSON.parse(evt.payload); } catch { /* keep defaults */ }
+        if (result.base64_image) {
+          _push({ type: "screenshot", base64: result.base64_image });
+          addScreenshot(result.base64_image);
+        } else if (result.error) {
+          const t = `⚠ Tool error: ${result.error}`;
+          _push({ type: "bubble", role: "assistant", text: t });
+          addBubble("assistant", t);
+        } else if (result.output) {
+          const t = `[result] ${result.output}`;
+          _push({ type: "bubble", role: "assistant", text: t });
+          addBubble("assistant", t);
+        }
+        continue;
+      }
+
+      if (evt.event_type === "completed") {
+        flushText();
+        _push({ type: "completed_pill" });
+        _appendCompletedPill();
+        continue;
+      }
+
+      if (evt.event_type === "error" || evt.event_type === "api_error") {
+        flushText();
+        const t = `⚠ Error: ${evt.payload}`;
+        _push({ type: "bubble", role: "assistant", text: t });
+        addBubble("assistant", t);
+        continue;
+      }
+    }
+
+    flushText(); // trailing text if the session was interrupted mid-stream
+    setStatus("Idle");
+  } catch (err) {
+    console.warn("loadFullHistory failed:", err);
+    setStatus("Idle");
+  }
+}
+
+/** Simple text-only fallback (kept for internal use / fallback paths). */
 async function loadHistory(s) {
   try {
     const res = await fetch(`${fixLoopback(s.api_base_url)}/history`);
@@ -379,6 +624,7 @@ async function loadHistory(s) {
     const messages = await res.json();
     clearMessages();
     for (const m of messages) {
+      _push({ type: "bubble", role: m.role, text: m.content });
       addBubble(m.role, m.content);
     }
     setStatus("Idle");
@@ -494,32 +740,63 @@ function handleSseEvent(type, raw, s) {
   }
 
   if (type === "tool_use") {
-    let label = "[tool]";
+    let toolName = "tool";
+    let inputObj = {};
     try {
       const obj = JSON.parse(payload);
-      label = `[${obj.name}] ${JSON.stringify(obj.input).slice(0, 120)}`;
-    } catch {
-      label = `[tool] ${payload}`;
-    }
-    addBubble("assistant", label);
+      toolName = obj.name || "tool";
+      inputObj = obj.input || {};
+    } catch { /* keep defaults */ }
+    logEvent(type, `${toolName}: ${inputObj.action || ""}`);
+    // Seal any in-progress streamed text into the cache before the tool card.
+    _flushStream();
+    streamBubble = null;
+    streamText = "";
+    _push({ type: "tool_use", toolName, inputObj });
+    addToolUseCard(toolName, inputObj);
     return;
   }
 
   if (type === "tool_result") {
-    addBubble("assistant", `[result] ${payload.slice(0, 200)}`);
+    let result = {};
+    try { result = JSON.parse(payload); } catch { /* keep defaults */ }
+
+    if (result.base64_image) {
+      logEvent(type, "📸 screenshot");
+      _push({ type: "screenshot", base64: result.base64_image });
+      addScreenshot(result.base64_image);
+    } else if (result.error) {
+      logEvent(type, `error: ${result.error}`);
+      const text = `⚠ Tool error: ${result.error}`;
+      _push({ type: "bubble", role: "assistant", text });
+      addBubble("assistant", text);
+    } else if (result.output) {
+      logEvent(type, String(result.output).slice(0, 80));
+      const text = `[result] ${result.output}`;
+      _push({ type: "bubble", role: "assistant", text });
+      addBubble("assistant", text);
+    } else if (result.has_screenshot) {
+      logEvent(type, "📸 screenshot (already sent)");
+    }
     return;
   }
 
   if (type === "completed") {
+    // Seal the final streamed text into the cache before marking complete.
+    _flushStream();
     streamBubble = null;
     streamText = "";
     setStatus("Idle");
-    loadHistory(s);
+    _push({ type: "completed_pill" });
+    _appendCompletedPill();
+    $("composer").focus();
     return;
   }
 
   if (type === "error" || type === "api_error") {
-    addBubble("assistant", `⚠ Error: ${payload}`);
+    const text = `⚠ Error: ${payload}`;
+    _push({ type: "bubble", role: "assistant", text });
+    addBubble("assistant", text);
     setStatus("Error");
     return;
   }
@@ -543,6 +820,7 @@ async function sendMessage() {
 
   $("composer").value = "";
   $("sendBtn").disabled = true;
+  _push({ type: "bubble", role: "user", text });
   addBubble("user", text);
   setStatus("Sending…");
 
@@ -624,6 +902,8 @@ async function confirmDelete() {
   } catch {
     showToast("Could not reach orchestrator to remove session.", "error");
   }
+
+  sessionMsgCache.delete(id);
 
   if (activeId === id) {
     closeSse();

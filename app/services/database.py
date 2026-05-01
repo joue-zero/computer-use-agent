@@ -151,6 +151,25 @@ class Database:
                 for row in rows
             ]
 
+    def list_events(self, session_id: str) -> list[SessionEvent]:
+        with self._SessionLocal() as db:
+            stmt = (
+                select(_EventRow)
+                .where(_EventRow.session_id == session_id)
+                .order_by(_EventRow.id.asc())
+            )
+            rows = db.execute(stmt).scalars().all()
+            return [
+                SessionEvent(
+                    id=row.id,
+                    session_id=row.session_id,
+                    event_type=row.event_type,
+                    payload=row.payload,
+                    created_at=row.created_at,
+                )
+                for row in rows
+            ]
+
     def insert_event(self, session_id: str, event_type: str, payload: str) -> SessionEvent:
         now = datetime.now(UTC)
         with self._SessionLocal() as db:

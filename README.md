@@ -6,6 +6,8 @@ A production-quality FastAPI backend that replaces the Streamlit interface in An
 [computer-use-demo](https://github.com/anthropics/anthropic-quickstarts/tree/main/computer-use-demo)
 with a scalable, concurrent session management API.
 
+📹 **Demo video**: [link](https://drive.google.com/drive/folders/1fB6mIHDU45xGKK9rY1_d6niYnRXkIWT1?usp=sharing)
+
 ---
 
 ## Architecture
@@ -30,7 +32,7 @@ with a scalable, concurrent session management API.
            ▼                           ▼          ▼
      ┌──────────┐              ┌────────────┐  ┌────────────────┐
      │ Postgres │              │ Xvfb + VNC │  │  Anthropic API │
-     │ (shared) │              │   noVNC    │  │  (claude-3.x)  │
+     │ (shared) │              │   noVNC    │  │ (claude-sonnet)│
      └──────────┘              └────────────┘  └────────────────┘
 ```
 
@@ -72,7 +74,7 @@ with a scalable, concurrent session management API.
 │       └── anthropic_adapter.py # Imports sampling_loop from quickstart repo
 │
 ├── Dockerfile.orchestrator     # Slim Python image for the orchestrator
-├── Dockerfile.session          # Based on ghcr.io/anthropics/anthropic-quickstarts
+├── Dockerfile.session          # Built from ubuntu:22.04; copies loop+tools from computer-use-demo/
 ├── session_entrypoint.sh       # Container startup: Xvfb → VNC → noVNC → uvicorn
 ├── docker-compose.yml          # Orchestrator + Postgres + session-runtime build target
 └── pyproject.toml
@@ -80,63 +82,35 @@ with a scalable, concurrent session management API.
 
 ---
 
-## Quick start (recommended: run orchestrator natively on Windows/macOS)
-
-Running the orchestrator process natively gives it direct access to the Docker socket
-without needing to expose Docker's TCP API.
+## Quick start
 
 ### Prerequisites
 
 - Docker Desktop (running)
-- Python 3.11+
 - An [Anthropic API key](https://platform.claude.com/settings/keys)
 
-### 1 — Clone the Anthropic quickstart
-
-```bash
-git submodule update --init --recursive
-# or manually:
-git clone https://github.com/anthropics/anthropic-quickstarts.git
-```
-
-### 2 — Configure environment
+### 1 — Configure environment
 
 ```bash
 cp .env.example .env
 # Edit .env and set ANTHROPIC_API_KEY
 ```
 
-### 3 — Build the session runtime image
+### 2 — Build the session runtime image
 
-This image is built once. The orchestrator spawns containers from it on demand.
+Built once. The orchestrator spawns fresh containers from it on demand.
 
 ```bash
-docker compose --profile build-only build session-runtime
+docker compose build session-runtime
 ```
 
-### 4 — Start Postgres
+### 3 — Start everything
 
 ```bash
-docker compose up -d postgres
-```
-
-### 5 — Run the orchestrator natively
-
-```bash
-pip install -e .
-uvicorn orchestrator.main:app --host 0.0.0.0 --port 7000 --reload
+docker compose up -d
 ```
 
 Open **http://localhost:7000** in your browser.
-
----
-
-## Running the orchestrator inside Docker (optional)
-
-Requires Docker Desktop to expose its daemon on TCP (insecure, dev only):
-
-1. Docker Desktop → Settings → Advanced → **Expose daemon on tcp://localhost:2375 without TLS** ✓
-2. `docker compose up -d`
 
 ---
 
@@ -170,8 +144,28 @@ The orchestrator exposes a small REST API at **http://localhost:7000**.
 |--------|------|-------------|
 | `POST` | `/run` | Submit a task; returns `202` immediately |
 | `GET` | `/history` | All persisted user + assistant messages |
+| `GET` | `/events` | All stored events (used to reconstruct full history on page reload) |
 | `GET` | `/events/stream` | SSE stream of real-time agent events |
-| `GET` | `/session` | Session status |
+| `GET` | `/session` | Session status and current state |
+
+#### `POST /run` request / response
+
+```json
+// Request
+{ "content": "Search the weather in Dubai" }
+
+// Response 202
+{
+  "id": "uuid",
+  "session_id": "uuid",
+  "role": "user",
+  "content": "Search the weather in Dubai",
+  "created_at": "2026-05-01T19:00:00Z"
+}
+
+// Response 409 — agent already busy
+{ "detail": "Session is currently processing a task — wait for it to finish" }
+```
 
 #### SSE event types
 
@@ -180,7 +174,7 @@ The orchestrator exposes a small REST API at **http://localhost:7000**.
 | `session_started` | `"processing"` |
 | `assistant_chunk` | Incremental text from the model |
 | `tool_use` | `{"name": "...", "input": {...}}` |
-| `tool_result` | `{"tool_use_id": "...", "output": "...", "error": null}` |
+| `tool_result` | `{"tool_use_id": "...", "output": "...", "base64_image": "<base64 or null>", "error": null}` |
 | `completed` | `"waiting next input"` |
 | `error` | Error message string |
 | `heartbeat` | ISO timestamp (keep-alive) |
@@ -208,6 +202,25 @@ Browser                 Orchestrator            Docker          Session Runtime
    │◄─── SSE: tool_result ─────────────────────────────────────────────│
    │◄─── SSE: assistant_chunk (text) ──────────────────────────────────│
    │◄─── SSE: completed ───────────────────────────────────────────────│
+```
+
+#### Concurrent sessions sequence
+
+```
+Browser A          Browser B          Orchestrator       Docker
+   │                   │                   │                │
+   │── POST /sessions ────────────────────►│                │
+   │                   │                   │── spawn ctr A─►│
+   │◄── api_url_A ─────────────────────────│                │
+   │                   │                   │                │
+   │                   │── POST /sessions─►│                │
+   │                   │                   │── spawn ctr B─►│  ← starts immediately, no wait
+   │                   │◄── api_url_B ─────│                │
+   │                   │                   │                │
+   │── POST A/run ─────────────────────────────────────────►│ Container A
+   │                   │── POST B/run ─────────────────────►│ Container B  ← runs in parallel
+   │◄── SSE A stream ──│                                    │
+   │                   │◄── SSE B stream ───────────────────│
 ```
 
 ---
@@ -244,7 +257,7 @@ the system dynamically spawns a new worker for every incoming session request.
 |----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | *(required)* | Anthropic API key passed to each session container |
 | `DATABASE_URL` | *(required)* | Postgres connection URL for the orchestrator |
-| `DOCKER_BASE_URL` | `tcp://host.docker.internal:2375` | Docker daemon endpoint |
+| `DOCKER_BASE_URL` | `unix:///var/run/docker.sock` | Docker daemon endpoint (socket mounted via compose) |
 | `SESSION_RUNTIME_IMAGE` | `computeruse-session-runtime:latest` | Image spawned per session |
 | `DOCKER_NETWORK` | `computeruse_default` | Docker network containers join |
 | `SESSION_MAX_AGE_HOURS` | `2` | Sessions older than this are auto-stopped |

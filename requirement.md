@@ -128,7 +128,7 @@ The revised target architecture requires:
     3. Ensuring the system handles concurrent session requests without race conditions.
     4. Building docker image and compose for both local development and production deployment.
     
-    ![image.png](attachment:71346550-8ead-427c-b9aa-b2742e5c4290:image.png)
+    ![[alt text](images/image.png)]
     
 2. **Frontend:** Simple interface for testing backends APIs (***Swagger, OpenAPI, and Streamlit is not allowed***) - use tools like [lovable.dev](https://lovable.dev/) or basic HTML/JavaScript. No frontend experience needed. The UI example below shows the general concept of session management and real-time progress tracking.
 
@@ -179,3 +179,11 @@ All documentation must be written in clear, concise `English` to ensure that eve
     - README completeness
     - API documentation
     - Sequence diagrams
+
+
+
+
+
+
+    volumes:
+  - /var/run/docker.sock:/var/run/docker.sock

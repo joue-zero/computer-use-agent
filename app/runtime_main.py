@@ -126,6 +126,14 @@ def history() -> list[MessageResponse]:
     return database.list_messages(sid)
 
 
+@app.get("/events", response_model=list[SessionEvent], tags=["session"])
+def events() -> list[SessionEvent]:
+    """Return all stored events in order — used to reconstruct the full
+    step-by-step view (tool calls, screenshots, reasoning) after a page reload."""
+    sid = _ensure_session()
+    return database.list_events(sid)
+
+
 @app.get("/events/stream", tags=["session"])
 async def stream_events() -> StreamingResponse:
     """SSE stream of real-time agent execution events."""

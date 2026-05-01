@@ -1,29 +1,24 @@
-import sys
 from functools import lru_cache
 
 
 @lru_cache
 def load_sampling_loop():
     """
-    Import the Anthropic computer-use sampling loop.
+    Import the agentic sampling loop from the computer_use_demo package that
+    was copied into the container at build time.
 
-    The session container is built FROM the Anthropic quickstart base image,
-    which installs `computer_use_demo` via `pip install -e .` from
-    /home/computeruse. Try a direct import first; if that fails, add the
-    known source directory as a fallback so the editable install is found.
+    Container layout (set up by Dockerfile.session):
+        /home/computeruse/
+            computer_use_demo/      ← copied from computer-use-demo/computer_use_demo/
+                __init__.py
+                loop.py             ← sampling_loop, APIProvider
+                tools/              ← computer, bash, edit tool implementations
+
+    /home/computeruse is on PYTHONPATH (set in session_entrypoint.sh), so
+    `from computer_use_demo.loop import ...` resolves to these local files.
+    loop.py uses relative imports (from .tools import ...) which is why we
+    treat it as a proper package rather than a standalone module.
     """
-    try:
-        from computer_use_demo.loop import APIProvider, sampling_loop  # noqa: PLC0415
-
-        return sampling_loop, APIProvider
-    except ModuleNotFoundError:
-        pass
-
-    # Fallback: editable-install .pth may not be on sys.path in all environments.
-    quickstart_home = "/home/computeruse"
-    if quickstart_home not in sys.path:
-        sys.path.insert(0, quickstart_home)
-
-    from computer_use_demo.loop import APIProvider, sampling_loop  # noqa: PLC0415
+    from computer_use_demo.loop import APIProvider, sampling_loop 
 
     return sampling_loop, APIProvider

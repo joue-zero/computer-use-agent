@@ -2,7 +2,7 @@ services:
 
   # ── Orchestrator ─────────────────────────────────────────────────────────
   # Handles session management and spawns per-session containers.
-  # Run natively on the host (recommended) or in Docker (requires TCP daemon).
+  # The Docker socket is mounted directly — no TCP daemon exposure needed.
   orchestrator:
     build:
       context: .
@@ -15,10 +15,12 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@postgres:5432/${POSTGRES_DB:-computer_use}"
-      DOCKER_BASE_URL: "tcp://host.docker.internal:2375"
+      DOCKER_BASE_URL: "unix:///var/run/docker.sock"
       SESSION_RUNTIME_IMAGE: "computeruse-session-runtime:latest"
       DOCKER_NETWORK: "computeruse_default"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

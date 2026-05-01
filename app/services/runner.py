@@ -75,15 +75,19 @@ class SessionRunner:
                     )
 
             def on_tool_result(result: object, tool_use_id: str) -> None:
-                payload = json.dumps(
-                    {
-                        "tool_use_id": tool_use_id,
-                        "output": getattr(result, "output", None),
-                        "error": getattr(result, "error", None),
-                    }
-                )
+                # Store base64 image in the DB so page-reload history can
+                # reconstruct the full screenshot timeline.
                 self._bus.publish_threadsafe(
-                    self._db.insert_event(session_id, "tool_result", payload)
+                    self._db.insert_event(
+                        session_id,
+                        "tool_result",
+                        json.dumps({
+                            "tool_use_id": tool_use_id,
+                            "output": getattr(result, "output", None),
+                            "base64_image": getattr(result, "base64_image", None),
+                            "error": getattr(result, "error", None),
+                        }),
+                    )
                 )
 
             def on_api_response(_req: object, _res: object, error: object) -> None:
