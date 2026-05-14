@@ -6,8 +6,6 @@ A production-quality FastAPI backend that replaces the Streamlit interface in An
 [computer-use-demo](https://github.com/anthropics/anthropic-quickstarts/tree/main/computer-use-demo)
 with a scalable, concurrent session management API.
 
-📹 **Demo video**: [link](https://drive.google.com/drive/folders/1fB6mIHDU45xGKK9rY1_d6niYnRXkIWT1?usp=sharing)
-
 ---
 
 ## Architecture
