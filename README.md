@@ -1,282 +1,177 @@
-# Computer Use Agent — Backend
+<div align="center">
 
-Author: Youssef Elnaggar
+# Computer Use Agent: session backend
 
-A production-quality FastAPI backend that replaces the Streamlit interface in Anthropic's
+**A FastAPI backend that runs Anthropic's computer-use agent in one isolated Docker desktop per session, with live progress over SSE and chat history in Postgres.**
+
+![Python](https://img.shields.io/badge/python-3.11%2B-3776ab?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-orchestrator%20%2B%20runtime-009688?logo=fastapi&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-one%20container%20per%20session-2496ed?logo=docker&logoColor=white)
+![Postgres](https://img.shields.io/badge/PostgreSQL-16-4169e1?logo=postgresql&logoColor=white)
+![Streaming](https://img.shields.io/badge/streaming-SSE-orange)
+
+</div>
+
+This project replaces the Streamlit interface of Anthropic's
 [computer-use-demo](https://github.com/anthropics/anthropic-quickstarts/tree/main/computer-use-demo)
-with a scalable, concurrent session management API.
+with a REST API and a small static web UI. The agent loop and the tools (screenshot, mouse and
+keyboard through `xdotool`, bash, file editor) are Anthropic's code, copied into
+`computer-use-demo/`. Everything around them is new: session lifecycle, one container per
+session, event streaming, persistence and the browser UI with an embedded noVNC view.
 
----
+The task behind it asked for concurrent sessions that never queue behind each other, so each
+session gets its own container and its own virtual display, spawned on demand with no fixed
+limit in the code.
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Browser UI (HTML/JS)                     │
-│  Sidebar (sessions) │  VNC iframe (noVNC) │  Chat + SSE stream  │
-└───────────┬─────────────────────────┬───────────────────────────┘
-            │ REST (create/list/del)  │ REST + SSE (per-session)
-            ▼                         ▼
-┌──────────────────────┐    ┌────────────────────────────────────┐
-│   Orchestrator API   │    │   Session Runtime Container (N)    │
-│   (FastAPI, :7000)   │    │   (FastAPI, :8000 inside container)│
-│                      │    │                                    │
-│  POST /sessions  ────┼───►│  /run     → agent loop (thread)    │
-│  GET  /sessions      │    │  /history → persisted messages     │
-│  DEL  /sessions/:id  │    │  /events/stream → SSE              │
-│                      │    │  /session → session status         │
-└──────────┬───────────┘    └──────────┬──────────┬──────────────┘
-           │                           │          │
-           ▼                           ▼          ▼
-     ┌──────────┐              ┌────────────┐  ┌────────────────┐
-     │ Postgres │              │ Xvfb + VNC │  │  Anthropic API │
-     │ (shared) │              │   noVNC    │  │ (claude-sonnet)│
-     └──────────┘              └────────────┘  └────────────────┘
-```
+![Architecture and request flow](docs/diagrams/architecture.svg)
 
-### Key design decisions
+Two FastAPI apps are involved:
 
-| Decision | Rationale |
+- **Orchestrator** (`orchestrator/`, port 7000). Creates, lists and deletes sessions. It starts a
+  container per session through the Docker SDK, records which host ports Docker assigned, and
+  runs a background loop that removes sessions older than a maximum age. It also serves the UI.
+- **Session runtime** (`app/`, port 8000 inside each container). Accepts a task, runs the
+  computer-use sampling loop in a background thread, stores every event in Postgres and pushes
+  it to SSE subscribers. One container serves exactly one session (`SESSION_ID`).
+
+After `POST /sessions`, the browser talks to the session container directly on its published
+port, for both the API and the noVNC view. The orchestrator is not in the path of agent traffic.
+
+## What it demonstrates
+
+| Area | What the code does |
 |---|---|
-| One Docker container per session | True parallel execution — each session has its own Xvfb desktop; no shared VM lock |
-| SSE (Server-Sent Events) | Simple, reliable, browser-native streaming; no WebSocket upgrade needed |
-| Postgres for persistence | Shared database lets all containers write chat history and events to one place |
-| threading.Lock per session | Prevents a second HTTP request from submitting a new task while the agent is running, without any external dependency |
-| Full history replay | Every call to `/run` rebuilds the Anthropic messages list from DB, giving the agent proper multi-turn context |
+| Concurrency without queuing | Each `POST /sessions` starts a new container with its own Xvfb display. Sessions share nothing except the database. |
+| Dynamic workers | Containers are created per request through the Docker SDK. Host ports are assigned by Docker (`None` port mapping), so there is no port table to run out of. |
+| Race protection inside a session | A non-blocking `threading.Lock` per session. A second `POST /run` while the agent is busy gets `409`. |
+| Real-time streaming | `GET /events/stream` is an SSE endpoint fed by an in-process, thread-safe event bus, with a 20 second heartbeat. |
+| Persistence | Sessions, user and assistant messages, and every event (including base64 screenshots) are stored with SQLAlchemy in Postgres. `GET /events` rebuilds the full step view after a page reload. |
+| Resource and lifecycle control | CPU and memory limits per container, and automatic removal of expired sessions (`SESSION_MAX_AGE_HOURS`, checked every `CLEANUP_INTERVAL_SECONDS`). |
+| Reuse of an existing agent stack | `app/services/anthropic_adapter.py` imports `sampling_loop` from the vendored `computer_use_demo` package. `Dockerfile.session` copies only `loop.py`, the tools and the desktop startup scripts, and leaves out the Streamlit app. |
+| Multi-turn context | On every `/run`, the message list is rebuilt from the database and sent to the model. |
 
----
+## API
 
-## Project layout
+### Orchestrator, `http://localhost:7000`
 
-```
-.
-├── orchestrator/               # Orchestrator service
-│   ├── main.py                 # FastAPI app — sessions CRUD + Docker spawn
-│   ├── config.py               # Settings (docker, db, image names)
-│   ├── db.py                   # Postgres ORM — session_runtimes table
-│   ├── docker_manager.py       # DockerSessionSpawner (spawn / stop_and_remove)
-│   ├── schemas.py              # Pydantic response models
-│   └── static/                 # Browser UI (Tailwind, vanilla JS)
-│       ├── index.html
-│       └── app.js
-│
-├── app/                        # Session runtime (runs inside each container)
-│   ├── runtime_main.py         # FastAPI app — /run, /history, /events/stream, /session
-│   ├── core/config.py          # Runtime settings (model, db url, api key)
-│   ├── schemas/session.py      # Shared Pydantic schemas
-│   └── services/
-│       ├── session_manager.py  # threading.Lock-based session locking
-│       ├── runner.py           # Background thread: sampling loop + SSE events
-│       ├── database.py         # SQLAlchemy ORM (sessions, messages, events)
-│       ├── event_bus.py        # Thread-safe in-process SSE publisher
-│       └── anthropic_adapter.py # Imports sampling_loop from quickstart repo
-│
-├── Dockerfile.orchestrator     # Slim Python image for the orchestrator
-├── Dockerfile.session          # Built from ubuntu:22.04; copies loop+tools from computer-use-demo/
-├── session_entrypoint.sh       # Container startup: Xvfb → VNC → noVNC → uvicorn
-├── docker-compose.yml          # Orchestrator + Postgres + session-runtime build target
-└── pyproject.toml
-```
+| Method | Path | Result |
+|---|---|---|
+| `GET` | `/` | The web UI |
+| `GET` | `/healthz` | `{"status": "ok"}` |
+| `POST` | `/sessions` | `201`. Starts a container and returns `session_id`, `api_base_url`, `vnc_web_url`, `vnc_raw_url` |
+| `GET` | `/sessions` | List of sessions, newest first, with container id, ports and `created_at` |
+| `GET` | `/sessions/{session_id}` | One session, or `404` |
+| `DELETE` | `/sessions/{session_id}` | `204`. Stops and removes the container, or `404` |
 
----
+FastAPI's generated docs for the orchestrator are available at `/docs`.
 
-## Quick start
+### Session runtime, at the `api_base_url` returned above
 
-### Prerequisites
+| Method | Path | Result |
+|---|---|---|
+| `GET` | `/healthz` | `{"status": "ok"}` |
+| `GET` | `/session` | Session record: `id`, `status` (`created`, `running`, `waiting_input`, `failed`), `model`, `provider`, timestamps |
+| `POST` | `/run` | Body `{"content": "<task>"}` (non-empty). `202` with the stored user message, or `409` if the agent is busy |
+| `GET` | `/history` | User and assistant messages in order |
+| `GET` | `/events` | All stored events in order |
+| `GET` | `/events/stream` | Server-Sent Events |
 
-- Docker Desktop (running)
-- An [Anthropic API key](https://platform.claude.com/settings/keys)
+SSE event names: `session_started`, `assistant_chunk`, `tool_use`, `tool_result`, `completed`,
+`error`, `api_error` and `heartbeat`. Each data line is JSON with `id`, `session_id`,
+`event_type`, `payload` (a string, JSON-encoded for `tool_use` and `tool_result`) and
+`created_at`. Heartbeats are sent as a bare ISO timestamp.
 
-### 1 — Configure environment
+Example:
 
 ```bash
-cp .env.example .env
-# Edit .env and set ANTHROPIC_API_KEY
+curl -s -X POST http://localhost:7000/sessions
+# take api_base_url from the response, then:
+curl -s -X POST "$API/run" -H "Content-Type: application/json" \
+     -d '{"content": "Search the weather in Dubai"}'
+curl -N "$API/events/stream"
 ```
 
-### 2 — Build the session runtime image
+## Run it
 
-Built once. The orchestrator spawns fresh containers from it on demand.
+Requirements: Docker with Compose, and an Anthropic API key.
 
 ```bash
-docker compose build session-runtime
+cp .env.example .env          # set ANTHROPIC_API_KEY
+docker compose -p computeruse build session-runtime
+docker compose -p computeruse up -d
 ```
 
-### 3 — Start everything
+Open <http://localhost:7000>, create a session, and send a task. Open it in two tabs to run two
+sessions side by side.
 
-```bash
-docker compose up -d
-```
+Notes:
 
-Open **http://localhost:7000** in your browser.
+- `session-runtime` is a build target only. The orchestrator starts its containers on demand.
+- `docker-compose.yml` sets `DOCKER_NETWORK=computeruse_default`. Docker Compose names the
+  network after the project, so keep `-p computeruse`, or change that value to match your
+  project name.
+- The orchestrator talks to Docker through the mounted `/var/run/docker.sock`.
+- The first image build is slow: it compiles Python 3.11 with pyenv and installs a desktop.
 
----
+## Configuration
 
-## API reference
+Set these in `.env` or the compose environment. Values are not listed here.
 
-The orchestrator exposes a small REST API at **http://localhost:7000**.
+| Name | Used by | Purpose |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | orchestrator, passed to each session container | API access for the agent. Required. |
+| `DATABASE_URL` | orchestrator, passed to each session container | Postgres connection URL |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | compose | Postgres container credentials and database name |
+| `DOCKER_BASE_URL` | orchestrator | Docker daemon endpoint (compose sets the unix socket) |
+| `SESSION_RUNTIME_IMAGE` | orchestrator | Image started for each session |
+| `DOCKER_NETWORK` | orchestrator | Network the session containers join |
+| `CONTAINER_CPU_LIMIT`, `CONTAINER_MEMORY_LIMIT` | orchestrator | Per-container resource caps |
+| `SESSION_MAX_AGE_HOURS`, `CLEANUP_INTERVAL_SECONDS` | orchestrator | Expiry policy and how often it runs |
+| `AGENT_MODEL` | session runtime | Claude model used by the loop |
+| `AGENT_TOOL_VERSION` | session runtime | Computer-use tool group, for example `computer_use_20250124` |
+| `MAX_TOKENS` | session runtime | Max tokens per model call |
+| `SESSION_ID` | session runtime | Set by the orchestrator per container. Do not set it yourself. |
 
-### Sessions
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/sessions` | Create a session; spawns a new VM container |
-| `GET` | `/sessions` | List all active sessions |
-| `GET` | `/sessions/{id}` | Get a single session |
-| `DELETE` | `/sessions/{id}` | Stop container and remove session |
-
-#### `POST /sessions` response
-
-```json
-{
-  "session_id": "uuid",
-  "api_base_url": "http://127.0.0.1:49200",
-  "vnc_web_url":  "http://127.0.0.1:49201/vnc.html",
-  "vnc_raw_url":  "vnc://127.0.0.1:49202"
-}
-```
-
-### Session runtime API (per-container, accessed via `api_base_url`)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/run` | Submit a task; returns `202` immediately |
-| `GET` | `/history` | All persisted user + assistant messages |
-| `GET` | `/events` | All stored events (used to reconstruct full history on page reload) |
-| `GET` | `/events/stream` | SSE stream of real-time agent events |
-| `GET` | `/session` | Session status and current state |
-
-#### `POST /run` request / response
-
-```json
-// Request
-{ "content": "Search the weather in Dubai" }
-
-// Response 202
-{
-  "id": "uuid",
-  "session_id": "uuid",
-  "role": "user",
-  "content": "Search the weather in Dubai",
-  "created_at": "2026-05-01T19:00:00Z"
-}
-
-// Response 409 — agent already busy
-{ "detail": "Session is currently processing a task — wait for it to finish" }
-```
-
-#### SSE event types
-
-| Event | Payload |
-|-------|---------|
-| `session_started` | `"processing"` |
-| `assistant_chunk` | Incremental text from the model |
-| `tool_use` | `{"name": "...", "input": {...}}` |
-| `tool_result` | `{"tool_use_id": "...", "output": "...", "base64_image": "<base64 or null>", "error": null}` |
-| `completed` | `"waiting next input"` |
-| `error` | Error message string |
-| `heartbeat` | ISO timestamp (keep-alive) |
-
----
-
-## Sequence diagram
+## Repository layout
 
 ```
-Browser                 Orchestrator            Docker          Session Runtime
-   │                        │                      │                   │
-   │── POST /sessions ─────►│                      │                   │
-   │                        │── spawn container ──►│                   │
-   │                        │◄── host ports ───────│                   │
-   │◄── {api_base_url, ...}─│                      │                   │
-   │                        │                      │                   │
-   │── EventSource(api/events/stream) ────────────────────────────────►│
-   │◄─────────────── heartbeat ────────────────────────────────────────│
-   │                        │                      │                   │
-   │── POST api/run ──────────────────────────────────────────────────►│
-   │◄─────────────── 202 Accepted ─────────────────────────────────────│
-   │                        │                      │  agent loop runs  │
-   │◄─── SSE: session_started ─────────────────────────────────────────│
-   │◄─── SSE: tool_use (screenshot) ───────────────────────────────────│
-   │◄─── SSE: tool_result ─────────────────────────────────────────────│
-   │◄─── SSE: assistant_chunk (text) ──────────────────────────────────│
-   │◄─── SSE: completed ───────────────────────────────────────────────│
+orchestrator/            session CRUD, Docker spawner, cleanup loop, static UI
+app/                     session runtime: API, runner thread, event bus, database
+computer-use-demo/       copy of Anthropic's quickstart (agent loop, tools, desktop scripts)
+Dockerfile.orchestrator  slim Python image for the orchestrator
+Dockerfile.session       Ubuntu 22.04 desktop + agent runtime
+session_entrypoint.sh    starts the desktop and noVNC, then uvicorn
+docker-compose.yml       orchestrator, Postgres, and the session image build target
+docs/diagrams/           architecture diagram (SVG and PNG)
 ```
 
-#### Concurrent sessions sequence
+## Limitations
 
-```
-Browser A          Browser B          Orchestrator       Docker
-   │                   │                   │                │
-   │── POST /sessions ────────────────────►│                │
-   │                   │                   │── spawn ctr A─►│
-   │◄── api_url_A ─────────────────────────│                │
-   │                   │                   │                │
-   │                   │── POST /sessions─►│                │
-   │                   │                   │── spawn ctr B─►│  ← starts immediately, no wait
-   │                   │◄── api_url_B ─────│                │
-   │                   │                   │                │
-   │── POST A/run ─────────────────────────────────────────►│ Container A
-   │                   │── POST B/run ─────────────────────►│ Container B  ← runs in parallel
-   │◄── SSE A stream ──│                                    │
-   │                   │◄── SSE B stream ───────────────────│
-```
+- **No authentication.** Neither API has any auth, the runtime API allows all CORS origins, and
+  each session container publishes its API, VNC and noVNC ports on the host. Run it locally or
+  behind something that restricts access.
+- **Powerful by design.** The agent has a bash tool inside the container, and the container user
+  has passwordless `sudo`. The orchestrator holds the Docker socket. Do not expose this to
+  untrusted users.
+- **Model context is text only.** The history sent to the model contains user messages and the
+  concatenated assistant text. Tool calls and screenshots from earlier turns are stored as
+  events and shown in the UI, but are not sent back to the model.
+- **Deleting a session removes the container only.** Its rows in `sessions`, `messages` and
+  `events` stay in Postgres, and no endpoint reads them once the container is gone.
+- **Slow subscribers lose events.** Each SSE queue holds 100 events and drops the oldest when
+  full. `GET /events` has the complete log.
+- **Anthropic provider only.** The runner hard-codes the Anthropic API, although the vendored
+  loop also supports Bedrock and Vertex.
+- **Unused upstream files.** `computer-use-demo/` still contains the Streamlit app and its tests,
+  which the Docker image does not use. There are no automated tests for `app/` or `orchestrator/`.
+- **Unbounded session count.** Nothing in the code caps the number of containers. The practical
+  limit is the host's CPU and memory.
 
----
+## Credits
 
-## Concurrency model
-
-Each `POST /sessions` call launches a **new Docker container** with a fully isolated
-desktop environment (Xvfb + VNC + noVNC + uvicorn). Two sessions never share a desktop,
-a display number, or a process — they run completely in parallel.
-
-Within a single session, an in-memory `threading.Lock` prevents two simultaneous
-`/run` requests from spawning two agent loops for the same session. The second request
-receives an HTTP 409.
-
-There is no global queue, no shared VM lock, and no fixed concurrency cap —
-the system dynamically spawns a new worker for every incoming session request.
-
----
-
-## Demo usage (Usage Case 2 — parallel sessions)
-
-1. Open **http://localhost:7000** in **two separate browser tabs**.
-2. In tab A, click **New Session** → send "Search the weather in Tokyo".
-3. In tab B, click **New Session** → send "Search the weather in New York".
-4. Verify both VNC panels show Firefox opening and searching **simultaneously**.
-
----
-
-## Environment variables
-
-### Orchestrator
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | *(required)* | Anthropic API key passed to each session container |
-| `DATABASE_URL` | *(required)* | Postgres connection URL for the orchestrator |
-| `DOCKER_BASE_URL` | `unix:///var/run/docker.sock` | Docker daemon endpoint (socket mounted via compose) |
-| `SESSION_RUNTIME_IMAGE` | `computeruse-session-runtime:latest` | Image spawned per session |
-| `DOCKER_NETWORK` | `computeruse_default` | Docker network containers join |
-| `SESSION_MAX_AGE_HOURS` | `2` | Sessions older than this are auto-stopped |
-| `CLEANUP_INTERVAL_SECONDS` | `60` | How often the cleanup task runs |
-| `CONTAINER_CPU_LIMIT` | `2.0` | vCPU cap per session container |
-| `CONTAINER_MEMORY_LIMIT` | `4g` | Memory cap per session container |
-
-### Postgres
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `POSTGRES_USER` | `app` | Database username |
-| `POSTGRES_PASSWORD` | `app` | Database password |
-| `POSTGRES_DB` | `computer_use` | Database name |
-
-### Session runtime (per-container)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | *(injected by orchestrator)* | Key used by the agent loop |
-| `AGENT_MODEL` | `claude-sonnet-4-5-20250929` | Claude model used by the agent |
-| `AGENT_TOOL_VERSION` | `computer_use_20250124` | Computer-use tool version string |
-| `MAX_TOKENS` | `4096` | Max tokens per API call |
-| `DATABASE_URL` | `postgresql+psycopg://app:app@postgres:5432/computer_use` |  Postgres Database |
+The agent loop, tools and desktop image scripts come from Anthropic's
+[anthropic-quickstarts](https://github.com/anthropics/anthropic-quickstarts) repository and keep
+their original license (`computer-use-demo/LICENSE`). Computer use is a beta feature, so read the
+safety notes in `computer-use-demo/README.md` before running it against anything that matters.
